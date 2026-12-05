@@ -47,6 +47,10 @@ CEC_PHYSICAL_INTEGER_DETECTED=""
 BT_PATH=""
 BT_VENDOR="${BT_VENDOR:-}"
 BT_PRODUCT="${BT_PRODUCT:-}"
+# Every adapter that gets wake enabled, as "vendor:product". hci numbering is
+# not stable across boots, so with several adapters we configure all of them
+# instead of whichever one happened to be hci0 at install time.
+BT_TARGETS=()
 BT_CLASS=""
 BT_SUBCLASS=""
 BT_PROTOCOL=""
@@ -344,10 +348,21 @@ select_bt_device() {
   else
     mapfile -t candidates < <(list_bt_candidates)
     ((${#candidates[@]} > 0)) || die "No Bluetooth HCI controller with a USB parent was detected."
-    selected_line="$(select_line_from_candidates "Detected Bluetooth USB devices:" "${candidates[@]}")"
+    if (( YES )) && ((${#candidates[@]} > 1)); then
+      # Unattended install with several adapters: enable wake on all of them.
+      local line path vendor product rest
+      for line in "${candidates[@]}"; do
+        IFS='|' read -r path vendor product rest <<<"$line"
+        [[ " ${BT_TARGETS[*]} " == *" $vendor:$product "* ]] || BT_TARGETS+=("$vendor:$product")
+      done
+      selected_line="${candidates[0]}"
+    else
+      selected_line="$(select_line_from_candidates "Detected Bluetooth USB devices:" "${candidates[@]}")"
+    fi
   fi
 
   IFS='|' read -r BT_PATH BT_VENDOR BT_PRODUCT BT_CLASS BT_SUBCLASS BT_PROTOCOL BT_MANUFACTURER BT_NAME <<<"$selected_line"
+  ((${#BT_TARGETS[@]} > 0)) || BT_TARGETS=("$BT_VENDOR:$BT_PRODUCT")
 }
 
 write_file() {
@@ -837,27 +852,42 @@ EOF2
 
 install_bt() {
   ensure_var_layout
-  log "Configuring Bluetooth wake for $BT_VENDOR:$BT_PRODUCT ($BT_MANUFACTURER $BT_NAME)"
+  ((${#BT_TARGETS[@]} > 0)) || BT_TARGETS=("$BT_VENDOR:$BT_PRODUCT")
+  local target helper_args=""
+  for target in "${BT_TARGETS[@]}"; do
+    helper_args+=" ${target%%:*} ${target##*:}"
+  done
+  log "Configuring Bluetooth wake for ${BT_TARGETS[*]}"
 
   cat <<'EOF2' | write_file "$BT_HELPER" 0755
 #!/usr/bin/env bash
 set -euo pipefail
-vendor="${1:?vendor ID required}"
-product="${2:?product ID required}"
+# Arguments are vendor/product ID pairs. An adapter that is currently
+# unplugged is skipped; only fail when none of them is present.
+(( $# >= 2 && $# % 2 == 0 )) || { echo "usage: $0 VENDOR PRODUCT [VENDOR PRODUCT...]" >&2; exit 2; }
 found=0
-for dev in /sys/bus/usb/devices/*; do
-  [[ -f "$dev/idVendor" && -f "$dev/idProduct" && -f "$dev/power/wakeup" ]] || continue
-  [[ "$(<"$dev/idVendor")" == "$vendor" && "$(<"$dev/idProduct")" == "$product" ]] || continue
-  echo enabled > "$dev/power/wakeup"
-  printf 'Enabled wakeup for %s (%s:%s)\n' "$(basename "$dev")" "$vendor" "$product"
-  found=1
+while (( $# >= 2 )); do
+  vendor="$1"
+  product="$2"
+  shift 2
+  matched=0
+  for dev in /sys/bus/usb/devices/*; do
+    [[ -f "$dev/idVendor" && -f "$dev/idProduct" && -f "$dev/power/wakeup" ]] || continue
+    [[ "$(<"$dev/idVendor")" == "$vendor" && "$(<"$dev/idProduct")" == "$product" ]] || continue
+    echo enabled > "$dev/power/wakeup"
+    printf 'Enabled wakeup for %s (%s:%s)\n' "$(basename "$dev")" "$vendor" "$product"
+    matched=1
+    found=1
+  done
+  (( matched == 1 )) || echo "Bluetooth USB device $vendor:$product not present, skipping" >&2
 done
-(( found == 1 )) || { echo "Bluetooth USB device $vendor:$product not found" >&2; exit 1; }
+(( found == 1 )) || { echo "No configured Bluetooth USB device found" >&2; exit 1; }
 EOF2
 
-  cat <<EOF2 | write_file "$BT_WAKE_RULE" 0644
-ACTION=="add|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="$BT_VENDOR", ATTR{idProduct}=="$BT_PRODUCT", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
-EOF2
+  for target in "${BT_TARGETS[@]}"; do
+    printf 'ACTION=="add|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="%s", ATTR{idProduct}=="%s", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"\n' \
+      "${target%%:*}" "${target##*:}"
+  done | write_file "$BT_WAKE_RULE" 0644
 
   cat <<EOF2 | write_file "$BT_WAKE_SERVICE" 0644
 [Unit]
@@ -866,14 +896,14 @@ After=bluetooth.target
 
 [Service]
 Type=oneshot
-ExecStart=$BT_HELPER $BT_VENDOR $BT_PRODUCT
+ExecStart=$BT_HELPER$helper_args
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF2
 
-  if [[ "$BT_VENDOR:$BT_PRODUCT" == "0e8d:0616" ]]; then
+  if [[ " ${BT_TARGETS[*]} " == *" 0e8d:0616 "* ]]; then
     log "Installing the MediaTek MT7921 btusb workaround"
     cat <<'EOF2' | write_file "$MTK_RULE" 0644
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", ATTR{idProduct}=="0616", RUN+="/bin/sh -c 'echo 0e8d 0616 > /sys/bus/usb/drivers/btusb/new_id'"
@@ -886,6 +916,7 @@ EOF2
 CONFIG_VERSION=$EXPECTED_CONFIG_VERSION
 BT_VENDOR=$BT_VENDOR
 BT_PRODUCT=$BT_PRODUCT
+BT_WAKE_TARGETS="${BT_TARGETS[*]}"
 EOF2
 
   cleanup_legacy_state_files
@@ -1059,12 +1090,19 @@ get_wake_service_argument() {
 }
 
 configured_bt_ids_from_service() {
-  local execstart helper vendor product
+  # Prints "helper|vendor:product vendor:product ...".
+  local execstart helper targets=""
+  local -a ids=()
   execstart="$(get_service_execstart "$BT_WAKE_SERVICE" || true)"
   [[ -n "$execstart" ]] || return 1
-  read -r helper vendor product _ <<<"$execstart"
-  [[ -n "$vendor" && -n "$product" ]] || return 1
-  printf '%s|%s|%s\n' "$helper" "$vendor" "$product"
+  read -r helper execstart <<<"$execstart"
+  read -r -a ids <<<"$execstart"
+  ((${#ids[@]} >= 2)) || return 1
+  while ((${#ids[@]} >= 2)); do
+    targets+="${targets:+ }${ids[0]}:${ids[1]}"
+    ids=("${ids[@]:2}")
+  done
+  printf '%s|%s\n' "$helper" "$targets"
 }
 
 infer_desktop_context_from_services() {
@@ -1250,7 +1288,7 @@ report_bt_state_inventory() {
   fi
 
   if [[ -n "${BT_VENDOR:-}" && -n "${BT_PRODUCT:-}" ]]; then
-    printf 'OK   Stored Bluetooth wake target: %s:%s\n' "$BT_VENDOR" "$BT_PRODUCT"
+    printf 'OK   Stored Bluetooth wake target: %s\n' "${BT_WAKE_TARGETS:-$BT_VENDOR:$BT_PRODUCT}"
   else
     printf 'FAIL Stored Bluetooth wake target missing\n'
     failures=$((failures + 1))
@@ -1276,38 +1314,54 @@ report_bt_hardware_inventory() {
     return 1
   fi
 
+  local targets target any_matched=0
   configured="$(configured_bt_ids_from_service || true)"
   if [[ -n "$configured" ]]; then
-    IFS='|' read -r helper vendor product <<<"$configured"
-    printf 'OK   Configured Bluetooth wake target: %s:%s\n' "$vendor" "$product"
+    IFS='|' read -r helper targets <<<"$configured"
+    printf 'OK   Configured Bluetooth wake target: %s\n' "${targets// /, }"
     printf 'OK   bt-wakeup helper path: %s\n' "$helper"
   elif [[ -n "${BT_VENDOR:-}" && -n "${BT_PRODUCT:-}" ]]; then
-    vendor="$BT_VENDOR"
-    product="$BT_PRODUCT"
-    printf 'OK   Stored Bluetooth wake target: %s:%s\n' "$vendor" "$product"
+    targets="${BT_WAKE_TARGETS:-$BT_VENDOR:$BT_PRODUCT}"
+    printf 'OK   Stored Bluetooth wake target: %s\n' "${targets// /, }"
   else
     printf 'WARN No configured Bluetooth vendor/product IDs were found\n'
     return 0
   fi
 
-  for dev in /sys/bus/usb/devices/*; do
-    [[ -f "$dev/idVendor" && -f "$dev/idProduct" ]] || continue
-    [[ "$(basename "$dev")" == *:* ]] && continue
-    [[ "$(<"$dev/idVendor")" == "$vendor" && "$(<"$dev/idProduct")" == "$product" ]] || continue
-    matched=1
-    wake="$(cat "$dev/power/wakeup" 2>/dev/null || echo unavailable)"
-    if [[ "$wake" == "enabled" ]]; then
-      printf 'OK   %s (%s:%s) wakeup enabled\n' "$(basename "$dev")" "$vendor" "$product"
-    else
-      printf 'FAIL %s (%s:%s) wakeup is %s\n' "$(basename "$dev")" "$vendor" "$product" "$wake"
+  for target in $targets; do
+    vendor="${target%%:*}"
+    product="${target##*:}"
+    matched=0
+    for dev in /sys/bus/usb/devices/*; do
+      [[ -f "$dev/idVendor" && -f "$dev/idProduct" ]] || continue
+      [[ "$(basename "$dev")" == *:* ]] && continue
+      [[ "$(<"$dev/idVendor")" == "$vendor" && "$(<"$dev/idProduct")" == "$product" ]] || continue
+      matched=1
+      any_matched=1
+      wake="$(cat "$dev/power/wakeup" 2>/dev/null || echo unavailable)"
+      if [[ "$wake" == "enabled" ]]; then
+        printf 'OK   %s (%s:%s) wakeup enabled\n' "$(basename "$dev")" "$vendor" "$product"
+      else
+        printf 'FAIL %s (%s:%s) wakeup is %s\n' "$(basename "$dev")" "$vendor" "$product" "$wake"
+        failures=$((failures + 1))
+      fi
+    done
+    (( matched == 1 )) || printf 'WARN Bluetooth device %s:%s not plugged in\n' "$vendor" "$product"
+  done
+
+  if (( any_matched == 0 )); then
+    printf 'FAIL None of the configured Bluetooth devices were found: %s\n' "$targets"
+    failures=$((failures + 1))
+  fi
+
+  # An adapter that is present but not configured cannot wake the system.
+  for configured in "${candidates[@]}"; do
+    IFS='|' read -r path vendor product class subclass protocol manufacturer name <<<"$configured"
+    if [[ " $targets " != *" $vendor:$product "* ]]; then
+      printf 'FAIL Bluetooth adapter %s (%s:%s) has no wake configured; re-run --install --bluetooth\n' "$path" "$vendor" "$product"
       failures=$((failures + 1))
     fi
   done
-
-  if (( matched == 0 )); then
-    printf 'FAIL Bluetooth device %s:%s not found\n' "$vendor" "$product"
-    failures=$((failures + 1))
-  fi
 
   return "$failures"
 }
@@ -1812,7 +1866,7 @@ install_bluetooth_setup() {
   cat <<SUMMARY
 
 Detected Bluetooth configuration:
-  Bluetooth USB:      $BT_PATH ($BT_VENDOR:$BT_PRODUCT)
+  Bluetooth USB:      $BT_PATH (${BT_TARGETS[*]})
   Bluetooth name:     ${BT_MANUFACTURER:-} ${BT_NAME:-}
   Persistent layout:  $VAR_LIB_DIR
 SUMMARY
@@ -1938,7 +1992,7 @@ Detected configuration:
   CEC D-Bus path:     $CEC_OBJECT_PATH
   Physical address:   $CEC_PHYSICAL_ADDRESS_DETECTED
   Active-source value:$CEC_PHYSICAL_INTEGER_DETECTED
-  Bluetooth USB:      $BT_PATH ($BT_VENDOR:$BT_PRODUCT)
+  Bluetooth USB:      $BT_PATH (${BT_TARGETS[*]})
   Bluetooth name:     ${BT_MANUFACTURER:-} ${BT_NAME:-}
   Persistent layout:  $VAR_LIB_DIR
 SUMMARY
