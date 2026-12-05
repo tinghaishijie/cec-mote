@@ -523,6 +523,7 @@ CEC_INTERFACE="$CEC_INTERFACE"
 POLICY_FILE="$VAR_LIB_DIR/cec-wake-policy.conf"
 STREAM_WATCH_SECONDS=300
 STREAM_WATCH_INTERVAL=2
+TV_GUARD_HELD=0
 BOOT_BUS_WAIT_SECONDS=180
 BOOT_SETTLE_SECONDS=5
 # Snapshot of the streaming devices present at the last suspend. Lives in the
@@ -609,9 +610,42 @@ snapshot_stream_baseline() {
 }
 
 restart_cecd() {
+  # A stream guard (see hold_tv_guard) may have left cecd masked; an explicit
+  # standby/wake always takes precedence over it.
+  systemctl --user unmask --runtime cecd.service >/dev/null 2>&1 || true
   if ! systemctl --user restart cecd.service >/dev/null 2>&1; then
     warn "Failed to restart cecd.service"
   fi
+}
+
+# Give cecd back after hold_tv_guard. Safe to call when no guard is held.
+release_tv_guard() {
+  [[ "\$TV_GUARD_HELD" == "1" ]] || return 0
+  TV_GUARD_HELD=0
+  systemctl --user unmask --runtime cecd.service >/dev/null 2>&1 || true
+  systemctl --user start cecd.service >/dev/null 2>&1 || warn "Failed to start cecd.service"
+  log "Stream guard released; cecd is running again"
+}
+
+# Keep the TV off for as long as the stream that made us turn it off lasts.
+# Steam asks cecd to wake the TV on every Guide/Steam button press (including
+# the ones a streaming client sends) and ignores its own CEC settings when
+# doing so, so the only way to stop it is to take cecd away: stop it and mask
+# it for this session, so D-Bus activation cannot bring it back. The mask is a
+# runtime one (it lives in XDG_RUNTIME_DIR), so a reboot or logout clears it
+# even if we never get to release it. Returns once the stream has ended or the
+# machine has been through a suspend (the pre-suspend standby unmasks cecd
+# itself), with cecd running again.
+hold_tv_guard() {
+  local cycle="\$1"
+  log "Stopping cecd until the stream ends so button presses cannot wake the TV"
+  TV_GUARD_HELD=1
+  systemctl --user mask --runtime cecd.service >/dev/null 2>&1 || warn "Failed to mask cecd.service"
+  systemctl --user stop cecd.service >/dev/null 2>&1 || warn "Failed to stop cecd.service"
+  while streaming_session_active && [[ "\$(last_resume_epoch)" == "\$cycle" ]]; do
+    sleep "\$STREAM_WATCH_INTERVAL"
+  done
+  release_tv_guard
 }
 
 wait_for_cecd_object() {
@@ -712,12 +746,16 @@ main() {
       # wake) and, when it does, send CEC standby to turn the TV back off. Because we
       # run strictly after the wake, our standby can never be clobbered by a later
       # Wake. Bounded to STREAM_WATCH_SECONDS so a later unrelated stream never
-      # interrupts ongoing local use.
+      # interrupts ongoing local use. Once the TV is off we hold it off until the
+      # stream ends (see hold_tv_guard), then watch for one more window so a
+      # reconnect is treated like the first connection.
       if ! skip_cec_wake_on_network; then
         exit 0
       fi
       local elapsed=0 cycle current_cycle
       cycle="\$(last_resume_epoch)"
+      trap release_tv_guard EXIT
+      trap 'exit 0' TERM INT
       while (( elapsed < STREAM_WATCH_SECONDS )); do
         # A watcher that is still running when the machine sleeps and resumes
         # again is not restarted by systemd, so start a fresh window ourselves.
@@ -739,7 +777,10 @@ main() {
           # standby; repeating it is harmless if the TV is already off.
           sleep 10
           call_cec Standby 0 || warn "Standby command failed"
-          exit 0
+          hold_tv_guard "\$(last_resume_epoch)"
+          cycle="\$(last_resume_epoch)"
+          elapsed=0
+          continue
         fi
         sleep "\$STREAM_WATCH_INTERVAL"
         elapsed=\$(( elapsed + STREAM_WATCH_INTERVAL ))
@@ -800,14 +841,16 @@ ExecStart=$CEC_HELPER wake $physical_int
 WantedBy=suspend.target
 EOF2
 
+  # Type=exec, not oneshot: the watcher stays up for the whole stream, and a
+  # oneshot that is still "activating" would hold up shutdown and hit a start
+  # timeout.
   cat <<EOF2 | write_file "$CEC_STREAM_WATCH_SERVICE" 0644
 [Unit]
 Description=CEC TV Standby when a stream starts after resume
 After=suspend.target cec-wake.service
 
 [Service]
-Type=oneshot
-TimeoutStartSec=360
+Type=exec
 User=$desktop_user
 Environment=XDG_RUNTIME_DIR=/run/user/$desktop_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$desktop_uid/bus
