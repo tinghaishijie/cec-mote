@@ -31,6 +31,16 @@ alone are not a reliable signal.) When a stream starts the watcher sends CEC sta
 to turn the TV back off, and repeats it once ten seconds later in case the TV was
 still powering on. The watcher never transmits while the wake is still running, so
 its standby is never overridden by the wake.
+
+Steam asks `cecd` to wake the TV every time the Guide/Steam button is pressed —
+including presses forwarded by the streaming client — and does so regardless of the
+CEC toggles in its own settings. So once the watcher has turned the TV off it stops
+`cecd` and masks it for the session (`systemctl --user mask --runtime`) until
+Sunshine logs `CLIENT DISCONNECTED` or the machine suspends, then starts it again and
+watches for another window in case the client reconnects. While the stream is up the
+plugin's CEC volume buttons and the TV remote passthrough do not work, since they go
+through `cecd` too. The mask lives in the runtime directory, so a reboot clears it.
+
 If a stream is already active at the moment the TV would be woken, the wake is
 skipped and the TV stays off; if the stream connects later the TV briefly turns on
 and then off — you are remote, so you don't see it. Only a stream that (re)connects
